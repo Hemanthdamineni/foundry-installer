@@ -298,10 +298,23 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
     tool_gate: ToolGate | None = None,
     workspace_path: str = ".",
 ) -> dict[str, Any]:
+    trace_id: str | None = None
+    if tracer is not None:
+        trace_id = tracer.create_trace_id()
+
     raw = await store.get_task(task_id)
     if raw is None:
         return {"accepted": False, "error": f"Task not found: {task_id}"}
     task = Task(**raw)
+
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:load_task",
+            task_id=task_id,
+            message="Task loaded",
+        )
 
     if task.status in (TaskStatus.DONE, TaskStatus.CANCELLED, TaskStatus.STALLED):
         return {
@@ -309,9 +322,9 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
             "error": f"Task is {task.status.value}. Cannot submit output.",
         }
 
-    if tracer is not None:
+    if trace_id is not None:
         await tracer.record_span(
-            tracer.create_trace_id(),
+            trace_id,
             phase=phase,
             tool="sdlc_submit_output",
             task_id=task_id,
@@ -331,6 +344,15 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
             "hint": "Omit next_phase or set next_phase to 'Specs'.",
         }
 
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:guard_checks",
+            task_id=task_id,
+            message="Guard checks passed",
+        )
+
     budget_check = await policy.check_budget(task)
     if budget_check.action == DecisionAction.ABORT:
         return {
@@ -339,10 +361,28 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
             "hint": "Budget exhausted. Task will be cancelled.",
         }
 
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:budget_check",
+            task_id=task_id,
+            message="Budget check passed",
+        )
+
     try:
         resolved = orchestrator.submit(phase, target=next_phase)
     except OrchestratorError as e:
         return {"accepted": False, "error": str(e), "hint": "Check phase graph configuration."}
+
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:fsm_resolve",
+            task_id=task_id,
+            message="FSM resolved",
+        )
 
     schema_violations = validate_phase_output(phase, output)
     if schema_violations:
@@ -373,6 +413,15 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
             ],
         }
 
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:schema_validation",
+            task_id=task_id,
+            message="Schema validation passed",
+        )
+
     task.iteration_count += 1
 
     verdict: JudgeVerdict | None = None
@@ -383,6 +432,15 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
             verdict, debate_transcript = await _run_debate_if_needed(
                 task, phase, output, verdict, debate_runtime,
             )
+
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:judge_evaluation",
+            task_id=task_id,
+            message="Judge evaluation done",
+        )
 
     if verdict is not None and not verdict.passed:
         if _is_iteration_limit_reached(phase, resolved, task.iteration_count, max_iterations):
@@ -422,6 +480,15 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
             if debate_info:
                 result["debate"] = debate_info
             return result
+
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:judge_verdict",
+            task_id=task_id,
+            message="Judge verdict processed",
+        )
 
     if _is_iteration_limit_reached(phase, resolved, task.iteration_count, max_iterations):
         resolved = "Done"
@@ -511,6 +578,15 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
                     "gates": [g.model_dump() for g in gate_sequence_result.gates],
                 }
 
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:tool_gate",
+            task_id=task_id,
+            message="Tool gate passed",
+        )
+
     record = PhaseRecord(
         phase=phase,
         status=PhaseStatus.ACCEPTED,
@@ -527,6 +603,7 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
     task.updated_at = datetime.now(UTC)
     if resolved == "Done":
         task.status = TaskStatus.DONE
+        await store.backup()
 
     checkpoint = Checkpoint(
         task_id=task_id,
@@ -570,6 +647,14 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
     debate_info = _debate_dict(debate_transcript)
     if debate_info:
         result["debate"] = debate_info
+    if trace_id is not None:
+        await tracer.record_span(
+            trace_id,
+            phase=phase,
+            tool="stage:phase_mutation",
+            task_id=task_id,
+            message="Phase mutation done",
+        )
     return result
 
 

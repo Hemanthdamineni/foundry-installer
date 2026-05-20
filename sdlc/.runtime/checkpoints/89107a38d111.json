@@ -1,0 +1,40 @@
+{
+  "task_id": "89107a38d111",
+  "phase": "Planning",
+  "history": [
+    {
+      "phase": "Chatting",
+      "status": "accepted",
+      "output": "Clarified.",
+      "model_used": null,
+      "token_estimate": null,
+      "duration_ms": null,
+      "started_at": null,
+      "completed_at": "2026-05-20T10:04:02.652760Z",
+      "error": null,
+      "lineage": null,
+      "iteration_count": 1,
+      "judge_verdict": null
+    },
+    {
+      "phase": "Specs",
+      "status": "accepted",
+      "output": "## Requirements\n- thing\n## Scope\n- in\n## Constraints\n- none",
+      "model_used": null,
+      "token_estimate": null,
+      "duration_ms": null,
+      "started_at": null,
+      "completed_at": "2026-05-20T10:04:03.718345Z",
+      "error": null,
+      "lineage": null,
+      "iteration_count": 2,
+      "judge_verdict": null
+    }
+  ],
+  "iteration_count": 2,
+  "adapter_states": {},
+  "created_at": "2026-05-20T10:04:03.718384Z",
+  "snapshot": null,
+  "debate_active": [],
+  "_schema_version": 1
+}

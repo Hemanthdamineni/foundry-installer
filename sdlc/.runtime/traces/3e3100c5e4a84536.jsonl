@@ -1,0 +1,1 @@
+{"trace_id": "3e3100c5e4a84536", "span_id": "dd44057a7ab94ac5", "parent_span_id": null, "phase": "Planning", "tool": "sdlc_get_next_action", "message": "", "level": "info", "task_id": "9824d5fc2634", "metadata": {"phase_index": 2}, "timestamp": "2026-05-20T10:15:15.301620+00:00", "duration_ms": 0, "error": null}

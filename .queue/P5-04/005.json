@@ -1,0 +1,5 @@
+{
+  "task_id": "P5-04-005",
+  "title": "Add backup restore CLI (`python -m sdlc.cli.restore`).",
+  "status": "pending"
+}

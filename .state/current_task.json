@@ -1,0 +1,5 @@
+{
+  "task_id": "TEST-001",
+  "objective": "echo 'TEST_SENTINEL_123' >> test_sentinel.txt",
+  "allowed_files": ["test_sentinel.txt"]
+}

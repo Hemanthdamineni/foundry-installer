@@ -1,0 +1,5 @@
+{
+  "steps": [
+    "Run `echo 'TEST_SENTINEL_123' >> test_sentinel.txt` in a bash command."
+  ]
+}

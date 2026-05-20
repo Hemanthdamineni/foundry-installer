@@ -156,6 +156,20 @@ class SqliteStore(StoreBackend):
             return None
         return cast("dict[str, Any]", json.loads(rows[0]["data"]))
 
+    async def backup(self) -> str:
+        conn = self._connection()
+        backups_dir = self._db_path.parent / "backups"
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        backup_path = backups_dir / f"sdlc_{timestamp}.db"
+        backup_conn = sqlite3.connect(str(backup_path))
+        try:
+            conn.backup(backup_conn, pages=-1)
+            backup_conn.commit()
+        finally:
+            backup_conn.close()
+        return str(backup_path)
+
     async def checkpoint(self) -> None:
         self._connection().execute("PRAGMA wal_checkpoint(RESTART)")
 

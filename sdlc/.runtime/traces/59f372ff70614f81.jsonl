@@ -1,0 +1,1 @@
+{"trace_id": "59f372ff70614f81", "span_id": "ec034cb63e134c8d", "parent_span_id": null, "phase": "Coding", "tool": "sdlc_request_approval", "message": "", "level": "info", "task_id": "2fb3f6896765", "metadata": {"approved": false}, "timestamp": "2026-05-20T10:02:12.761205+00:00", "duration_ms": 0, "error": null}

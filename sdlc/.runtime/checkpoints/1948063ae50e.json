@@ -1,0 +1,26 @@
+{
+  "task_id": "1948063ae50e",
+  "phase": "Specs",
+  "history": [
+    {
+      "phase": "Chatting",
+      "status": "accepted",
+      "output": "Clarified.",
+      "model_used": null,
+      "token_estimate": null,
+      "duration_ms": null,
+      "started_at": null,
+      "completed_at": "2026-05-20T09:46:16.492631Z",
+      "error": null,
+      "lineage": null,
+      "iteration_count": 1,
+      "judge_verdict": null
+    }
+  ],
+  "iteration_count": 1,
+  "adapter_states": {},
+  "created_at": "2026-05-20T09:46:16.492681Z",
+  "snapshot": null,
+  "debate_active": [],
+  "_schema_version": 1
+}

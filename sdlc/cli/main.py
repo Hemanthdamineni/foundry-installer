@@ -1,8 +1,9 @@
-"""sdlc-mcp CLI entry point — bootstrap, doctor, models, repair, upgrade."""
+"""sdlc-mcp CLI entry point — bootstrap, doctor, models, repair, upgrade, backup."""
 
 import argparse
 import sys
 
+from sdlc.cli.backup import run_backup
 from sdlc.cli.doctor import run_doctor
 from sdlc.cli.init import run_init
 from sdlc.cli.models import run_models
@@ -38,6 +39,8 @@ def cli(argv: list[str] | None = None) -> int:
         "upgrade", help="Upgrade prompts, templates, and config safely"
     )
 
+    sub.add_parser("backup", help="Create an online backup of the SDLC database")
+
     args = parser.parse_args(argv)
 
     match args.command:
@@ -51,6 +54,8 @@ def cli(argv: list[str] | None = None) -> int:
             return run_repair()
         case "upgrade":
             return run_upgrade()
+        case "backup":
+            return run_backup()
         case _:
             parser.print_help()
             return 1

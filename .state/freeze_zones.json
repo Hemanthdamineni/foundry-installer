@@ -1,0 +1,17 @@
+{
+  "frozen_paths": [
+    "scripts/orchestrator.sh",
+    "scripts/loop.sh",
+    "scripts/run_agent.sh",
+    "scripts/enforce_freeze.sh",
+    "scripts/track_churn.sh",
+    ".prompts/planner.md",
+    ".prompts/executor.md",
+    ".prompts/verifier.md",
+    ".prompts/repairer.md",
+    ".prompts/auditor.md",
+    ".prompts/refactorer.md",
+    ".prompts/docs_gap.md",
+    ".prompts/todo_manager.md"
+  ]
+}

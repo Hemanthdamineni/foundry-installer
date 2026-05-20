@@ -1,0 +1,5 @@
+{
+  "task_id": "P5-04-008",
+  "title": "Add integration test: compaction reduces database size.",
+  "status": "pending"
+}

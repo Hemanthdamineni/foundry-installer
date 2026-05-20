@@ -48,6 +48,10 @@ class StoreBackend(ABC):
         """Flush or checkpoint the backing store."""
 
     @abstractmethod
+    async def backup(self) -> str:
+        """Create an online backup of the backing store. Returns the backup path."""
+
+    @abstractmethod
     async def close(self) -> None:
         """Release backend resources."""
 

@@ -25,6 +25,26 @@
       "prompt": "{file:foundry/.opencode/agents/foundry.md}",
       "steps": 50,
       "temperature": 0.2
+    },
+    "orchestrator": {
+      "description": "Headless SDLC orchestration agent. Runs the execution loop autonomously — reads TODO.md, plans, implements, verifies, repairs, audits, and updates state. No user interaction needed.",
+      "mode": "primary",
+      "permission": {
+        "bash": "allow",
+        "edit": "allow",
+        "glob": "allow",
+        "grep": "allow",
+        "lsp": "allow",
+        "read": "allow",
+        "skill": "allow",
+        "task": "allow",
+        "todowrite": "allow",
+        "webfetch": "allow",
+        "websearch": "allow"
+      },
+      "prompt": "You are a headless SDLC orchestration agent. Run autonomously — do NOT ask the user questions. Read .state/current_task.json for your objective and .state/current_plan.json for the plan. Implement, verify, and report results. You have full bash/edit/read access. Never prompt for confirmation. Write results to the appropriate .state/ files.",
+      "steps": 150,
+      "temperature": 0.2
     }
   },
   "instructions": [
@@ -39,6 +59,14 @@
       "environment": {},
       "timeout": 10000,
       "type": "stdio"
+    },
+    "sdlc-orchestrator": {
+      "command": [
+        "sdlc-mcp"
+      ],
+      "enabled": true,
+      "environment": {},
+      "type": "local"
     }
   }
 }
