@@ -6,10 +6,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+DEPRECATED_KEYS = {"agents", "mcpServers", "plugins"}
+
 
 def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     """Deep-merge *overlay* into *base* (mutates base). Lists are appended."""
     for key, val in overlay.items():
+        if key in DEPRECATED_KEYS:
+            continue
         if key in base and isinstance(base[key], dict) and isinstance(val, dict):
             deep_merge(base[key], val)
         elif key in base and isinstance(base[key], list) and isinstance(val, list):
@@ -40,6 +44,9 @@ def merge_opencode_json(
         existing = {}
     else:
         return False
+
+    for key in DEPRECATED_KEYS:
+        existing.pop(key, None)
 
     before = json.dumps(existing, indent=2, sort_keys=True)
     deep_merge(existing, fragment)

@@ -5,21 +5,20 @@ from __future__ import annotations
 # ── opencode.json fragment ──────────────────────────────────────────────
 
 OPENCODE_FRAGMENT: dict = {
-    "mcpServers": {
+    "mcp": {
         "sdlc-orchestrator": {
-            "type": "stdio",
-            "command": "sdlc-mcp",
-            "args": [],
-            "env": {},
+            "type": "local",
+            "command": ["sdlc-mcp"],
+            "enabled": True,
+            "environment": {},
         },
     },
-    "agents": {
+    "agent": {
         "dev-sdlc": {
             "mode": "primary",
             "prompt": "{file:.opencode/skills/sdlc/SKILL.md}",
         },
     },
-    "plugins": [],
     "instructions": [],
 }
 
