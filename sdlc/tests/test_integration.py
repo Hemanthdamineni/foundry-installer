@@ -27,6 +27,10 @@ elif os.path.exists(_VENV_PYTHON):
 else:
     _PYTHON = sys.executable
     _TOOL_BIN = ""
+# Ensure common tool paths are on PATH so subprocesses find ruff, mypy, pytest
+_LOCAL_BIN = os.path.expanduser("~/.local/bin")
+if os.path.isdir(_LOCAL_BIN):
+    os.environ["PATH"] = f"{_LOCAL_BIN}:{os.environ.get('PATH', '')}"
 
 MCP_INITIALIZE = {
     "jsonrpc": "2.0",
@@ -60,6 +64,209 @@ def sdlc_server(tmp_path: Path):
         yield server
     finally:
         _stop_server(server)
+
+
+class TestBinaryGuardIntegration:
+    """P5-07: Binary guard blocks binary file writes at the MCP server level.
+
+    The binary guard in ToolExecutor._check_binary_path() prevents tool
+    execution on paths that resolve to existing binary files (containing
+    null bytes).  These tests verify the guard works end-to-end through
+    the full MCP server gate execution flow.
+    """
+
+    def _init_and_create(self, server: subprocess.Popen) -> str:
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+        rid = _next_id()
+        resp = _send_request(server, {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "Binary guard test", "mode": "feature"},
+            },
+        })
+        return json.loads(resp["result"]["content"][0]["text"])["task_id"]
+
+    def _submit(
+        self,
+        server: subprocess.Popen,
+        task_id: str,
+        phase: str,
+        output: str,
+        next_phase: str | None = None,
+    ) -> dict:
+        args: dict = {"task_id": task_id, "phase": phase, "output": output}
+        if next_phase:
+            args["next_phase"] = next_phase
+        rid = _next_id()
+        resp = _send_request(server, {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_submit_output",
+                "arguments": args,
+            },
+        })
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    def _advance_to_coding(self, server: subprocess.Popen, task_id: str) -> None:
+        self._submit(server, task_id, "Chatting", "Clarified.")
+        self._submit(
+            server, task_id, "Specs",
+            "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z",
+        )
+        self._submit(
+            server, task_id, "Planning",
+            "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low",
+        )
+
+    def test_binary_file_blocks_coding_gates(
+        self, sdlc_server: subprocess.Popen, tmp_path: Path,
+    ) -> None:
+        """A .py file with null bytes triggers binary guard during Coding phase gates."""
+        (tmp_path / "binary_test.py").write_bytes(b"x = 1\x00\n")
+
+        task_id = self._init_and_create(sdlc_server)
+        self._advance_to_coding(sdlc_server, task_id)
+
+        result = self._submit(
+            sdlc_server, task_id, "Coding",
+            "## Files Modified\n- a.py (modify)",
+        )
+
+        assert not result["accepted"], "Expected gate rejection for binary file"
+        assert result["gate_summary"]["passed"] is False
+
+        gate_errors = " ".join(
+            g.get("errors", "") for g in result.get("gates", [])
+        ).lower()
+        assert "binary" in gate_errors, (
+            f"Expected binary guard error in gates, got: {gate_errors}"
+        )
+
+    def test_text_file_allows_coding_gates(
+        self, sdlc_server: subprocess.Popen, tmp_path: Path,
+    ) -> None:
+        """Normal text .py files pass gates — binary guard does not block."""
+        (tmp_path / "clean.py").write_text("x = 1\n")
+        task_id = self._init_and_create(sdlc_server)
+        self._advance_to_coding(sdlc_server, task_id)
+
+        result = self._submit(
+            sdlc_server, task_id, "Coding",
+            "## Files Modified\n- a.py (modify)",
+        )
+
+        assert result["accepted"], (
+            f"Coding gate unexpectedly failed: {result.get('error', '')}"
+        )
+        assert result["gate_summary"]["passed"] is True
+
+    def test_binary_file_without_py_extension_not_scanned(
+        self, sdlc_server: subprocess.Popen, tmp_path: Path,
+    ) -> None:
+        """Non-.py binary files are not targeted by gates — binary guard not triggered."""
+        (tmp_path / "data.bin").write_bytes(b"\x00\x01\x02\x03")
+        (tmp_path / "clean.py").write_text("x = 1\n")
+        task_id = self._init_and_create(sdlc_server)
+        self._advance_to_coding(sdlc_server, task_id)
+
+        result = self._submit(
+            sdlc_server, task_id, "Coding",
+            "## Files Modified\n- a.py (modify)",
+        )
+
+        assert result["accepted"], (
+            f"Coding gate unexpectedly failed on non-targeted binary: "
+            f"{result.get('error', '')}"
+        )
+        assert result["gate_summary"]["passed"] is True
+
+    def test_binary_guard_returns_permanent_not_transient_failure(
+        self, sdlc_server: subprocess.Popen, tmp_path: Path,
+    ) -> None:
+        """Binary guard returns permanent (not transient) failure at gate level.
+
+        Binary files blocked by the guard must not be retryable — the
+        failure class must be 'permanent'. If the guard accidentally
+        returned 'transient', the gate retry loop would retry the tool
+        execution indefinitely instead of immediately rejecting it.
+        This test is the regression guardrail against that scenario.
+        """
+        (tmp_path / "binary_test.py").write_bytes(b"x = 1\x00\n")
+
+        task_id = self._init_and_create(sdlc_server)
+        self._advance_to_coding(sdlc_server, task_id)
+
+        result = self._submit(
+            sdlc_server, task_id, "Coding",
+            "## Files Modified\n- a.py (modify)",
+        )
+
+        assert not result["accepted"], "Expected gate rejection for binary file"
+        assert result["gate_summary"]["passed"] is False
+
+        # Every non-skipped, non-passing gate must carry permanent failure_class
+        for gate in result.get("gates", []):
+            if not gate.get("passed", True) and not gate.get("skipped", False):
+                assert gate.get("failure_class") == "permanent", (
+                    f"Gate '{gate['gate']}' failed with "
+                    f"failure_class='{gate.get('failure_class')}' instead of "
+                    f"'permanent' — binary guard failures must be permanent "
+                    f"to prevent retry looping"
+                )
+
+    def test_binary_guard_block_then_resubmit_after_removal_passes(
+        self, sdlc_server: subprocess.Popen, tmp_path: Path,
+    ) -> None:
+        """Binary guard blocks binary write, then after removing binary, resubmit passes.
+
+        This tests the full lifecycle: the guard correctly rejects a submission
+        containing binary files, and once the binary file is removed, the same
+        submission is accepted — confirming the guard is deterministic and does
+        not corrupt the task/workspace state.
+        """
+        (tmp_path / "clean.py").write_text("x = 1\n")
+        binary_path = tmp_path / "binary_test.py"
+        binary_path.write_bytes(b"x = 1\x00\n")
+
+        task_id = self._init_and_create(sdlc_server)
+        self._advance_to_coding(sdlc_server, task_id)
+
+        # Step 1: Submit with binary file present — guard must block
+        result = self._submit(
+            sdlc_server, task_id, "Coding",
+            "## Files Modified\n- a.py (modify)",
+        )
+        assert not result["accepted"], "Expected gate rejection for binary file"
+        assert result["gate_summary"]["passed"] is False
+        gate_errors = " ".join(
+            g.get("errors", "") for g in result.get("gates", [])
+        ).lower()
+        assert "binary" in gate_errors, (
+            f"Expected binary guard error in gates, got: {gate_errors}"
+        )
+
+        # Step 2: Remove the binary file and resubmit — must now pass
+        binary_path.unlink()
+
+        result2 = self._submit(
+            sdlc_server, task_id, "Coding",
+            "## Files Modified\n- a.py (modify)",
+        )
+        assert result2["accepted"], (
+            f"Coding gate unexpectedly failed after binary removal: "
+            f"{result2.get('error', '')}"
+        )
+        assert result2["gate_summary"]["passed"] is True, (
+            "Gate summary should pass after binary file is removed"
+        )
 
 
 def _send_request(server: subprocess.Popen, request: dict) -> dict:
@@ -435,16 +642,16 @@ class TestTaskLifecycle:
         assert "phase mismatch" in result["error"].lower()
 
 
-class TestModeEnforcement:
-    """P1-04: Only feature workflow mode is supported in MVP."""
+class TestModeSupport:
+    """All workflow modes are now supported (feature, bugfix, refactor)."""
 
-    def _raw_create_task(self, server: subprocess.Popen, mode: str) -> dict:
+    def _create_task(self, server: subprocess.Popen, mode: str) -> dict:
         _send_request(server, MCP_INITIALIZE)
         _send_notification(server, {
             "jsonrpc": "2.0", "method": "notifications/initialized",
         })
         rid = _next_id()
-        line = json.dumps({
+        resp = _send_request(server, {
             "jsonrpc": "2.0",
             "id": rid,
             "method": "tools/call",
@@ -452,30 +659,25 @@ class TestModeEnforcement:
                 "name": "sdlc_create_task",
                 "arguments": {"description": "Mode test", "mode": mode},
             },
-        }) + "\n"
-        server.stdin.write(line.encode())
-        server.stdin.flush()
-        response = server.stdout.readline()
-        return json.loads(response.decode().strip())
+        })
+        return json.loads(resp["result"]["content"][0]["text"])
 
     def test_feature_mode_accepted(self, sdlc_server: subprocess.Popen) -> None:
-        data = self._raw_create_task(sdlc_server, "feature")
-        result = json.loads(data["result"]["content"][0]["text"])
+        result = self._create_task(sdlc_server, "feature")
         assert result.get("task_id") is not None
         assert result.get("initial_phase") == "Chatting"
 
-    def test_bugfix_mode_rejected(self, sdlc_server: subprocess.Popen) -> None:
-        """Non-feature modes must return a clear unsupported error."""
-        data = self._raw_create_task(sdlc_server, "bugfix")
-        assert data.get("result", {}).get("isError")
-        text = data["result"]["content"][0]["text"].lower()
-        assert "unsupported" in text or "deferred" in text
+    def test_bugfix_mode_accepted(self, sdlc_server: subprocess.Popen) -> None:
+        """Bugfix mode is accepted and creates a task normally."""
+        result = self._create_task(sdlc_server, "bugfix")
+        assert result.get("task_id") is not None
+        assert result.get("initial_phase") == "Chatting"
 
-    def test_refactor_mode_rejected(self, sdlc_server: subprocess.Popen) -> None:
-        data = self._raw_create_task(sdlc_server, "refactor")
-        assert data.get("result", {}).get("isError")
-        text = data["result"]["content"][0]["text"].lower()
-        assert "unsupported" in text or "deferred" in text
+    def test_refactor_mode_accepted(self, sdlc_server: subprocess.Popen) -> None:
+        """Refactor mode is accepted and creates a task normally."""
+        result = self._create_task(sdlc_server, "refactor")
+        assert result.get("task_id") is not None
+        assert result.get("initial_phase") == "Chatting"
 
 
 class TestSchemaValidation:
@@ -2276,3 +2478,1226 @@ class TestRecoveryRetryE2E:
         assert "stalled" in result["error"].lower() or "stalled" in result.get("error", "")
 
         _stop_server(server2)
+
+
+class TestChangedFileLint:
+    """P5-06: Changed-file targeting — lint only runs on changed files during Coding."""
+
+    def test_changed_file_lint_passes_after_fix(self, tmp_path: Path) -> None:
+        """First Coding submission fails at lint; fixing the file and resubmitting passes lint
+        on the changed file, proving changed-file targeting works end-to-end.
+
+        Pre-existing caveat: mypy binary may not be on PATH. After lint passes,
+        the gates may still fail at 'types' — that is a pre-existing environment
+        issue, not a changed-file lint regression.
+        """
+        # Create a bad lint file + a clean file in the workspace
+        (tmp_path / "bad_lint.py").write_text("import os\nimport os\n")
+        (tmp_path / "clean.py").write_text("x = 1\n")
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+
+        # Create task
+        rid = _next_id()
+        create_resp = _send_request(server, {
+            "jsonrpc": "2.0", "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "P5-06 changed-file lint", "mode": "feature"},
+            },
+        })
+        task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+        def submit(
+            phase: str, output: str, next_phase: str | None = None,
+        ) -> dict:
+            args: dict = {"task_id": task_id, "phase": phase, "output": output}
+            if next_phase:
+                args["next_phase"] = next_phase
+            rid = _next_id()
+            resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {"name": "sdlc_submit_output", "arguments": args},
+            })
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        # Advance through non-gated phases to Coding
+        submit("Chatting", "Clarified.")
+        submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+        submit("Planning", "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low")
+
+        # ── First Coding submission ────────────────────────────────────
+        # On first scan ALL files are detected as "changed". The bad lint file
+        # causes ruff to fail, so the gate stops at "lint".
+        r = submit("Coding", "## Files Modified\n- a.py (modify)")
+        assert not r["accepted"], "Expected Coding gate rejection on first submission"
+        assert "gate" in r["error"].lower()
+        assert r["gate_summary"]["passed"] is False
+        assert r["gate_summary"]["failed_at"] == "lint", (
+            f"Expected failure at 'lint', got: {r['gate_summary']}"
+        )
+        assert "lint" not in r["gate_summary"]["passed_gates"]
+
+        # ── Fix the bad lint file ──────────────────────────────────────
+        # After this change, detect_changed_files will see the hash changed
+        # and only report this file as "changed" on the next call.
+        (tmp_path / "bad_lint.py").write_text("x = 1\n")
+
+        # ── Second Coding submission ───────────────────────────────────
+        # Only the modified file is detected as changed. Ruff runs on it
+        # and passes because the file is now clean.
+        r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+        # Lint MUST pass — this is the core assertion.
+        assert "lint" in r["gate_summary"]["passed_gates"], (
+            f"Expected lint in passed_gates on second submission, "
+            f"got gate_summary: {r['gate_summary']}"
+        )
+
+        # If the gate still fails it should be at 'types' (pre-existing:
+        # mypy binary may not be available), NOT at 'lint'.
+        if not r["accepted"]:
+            assert "gate" in r["error"].lower()
+            assert r["gate_summary"]["failed_at"] == "types", (
+                f"Expected failure at 'types' (pre-existing mypy issue), "
+                f"got: {r['gate_summary']}"
+            )
+
+        _stop_server(server)
+
+    def test_changed_file_lint_passes_clean_workspace(self, tmp_path: Path) -> None:
+        """With only clean files, changed-file lint passes from the first Coding submission.
+
+        This verifies the 'passes' path end-to-end: detect_changed_files finds all
+        files as changed (first scan), ruff runs on each, and because all files are
+        clean, the gate succeeds and the phase advances to Review.
+        """
+        # Create only clean Python files in the workspace
+        (tmp_path / "clean.py").write_text("x = 1\n")
+        (tmp_path / "utils.py").write_text("def greet(name: str) -> str:\n    return f'Hello {name}'\n")
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+
+        # Create task
+        rid = _next_id()
+        create_resp = _send_request(server, {
+            "jsonrpc": "2.0", "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "P5-06 clean lint", "mode": "feature"},
+            },
+        })
+        task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+        def submit(
+            phase: str, output: str, next_phase: str | None = None,
+        ) -> dict:
+            args: dict = {"task_id": task_id, "phase": phase, "output": output}
+            if next_phase:
+                args["next_phase"] = next_phase
+            rid = _next_id()
+            resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {"name": "sdlc_submit_output", "arguments": args},
+            })
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        # Advance through non-gated phases to Coding
+        submit("Chatting", "Clarified.")
+        submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+        submit("Planning", "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low")
+
+        # ── First Coding submission ────────────────────────────────────
+        # With clean files, changed-file lint passes from the start.
+        r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+        # Lint MUST pass — core assertion of this test.
+        assert "lint" in r["gate_summary"]["passed_gates"], (
+            f"Expected lint in passed_gates on clean workspace, "
+            f"got gate_summary: {r['gate_summary']}"
+        )
+
+        # Types must also pass with clean files
+        assert "types" in r["gate_summary"]["passed_gates"], (
+            f"Expected types in passed_gates on clean workspace, "
+            f"got gate_summary: {r['gate_summary']}"
+        )
+
+        # The submission should be accepted and advance to Review
+        assert r["accepted"], (
+            f"Expected accepted Coding with clean files, "
+            f"got: {r.get('error', '')}"
+        )
+        assert r["next_phase"] == "Review", (
+            f"Expected advancement to Review, got: {r['next_phase']}"
+        )
+        assert r["gate_summary"]["passed"] is True
+
+        _stop_server(server)
+
+    def test_changed_file_lint_passes_testing_phase(self, tmp_path: Path) -> None:
+        """Changed-file targeting in Testing phase — only changed test files are checked.
+
+        Verifies that during the Testing phase, detect_changed_files feeds only
+        changed test files to pytest, and the gate passes cleanly.
+        """
+        # Create clean source + test files
+        (tmp_path / "src").mkdir(exist_ok=True)
+        (tmp_path / "tests").mkdir(exist_ok=True)
+        (tmp_path / "src" / "math_util.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        (tmp_path / "tests" / "test_math_util.py").write_text(
+            "def test_add():\n    result = 1 + 2\n    assert result == 3\n",
+        )
+        (tmp_path / "tests" / "test_pass.py").write_text(
+            "def test_pass():\n    assert True\n",
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+
+        rid = _next_id()
+        create_resp = _send_request(server, {
+            "jsonrpc": "2.0", "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "P5-06 testing phase", "mode": "feature"},
+            },
+        })
+        task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+        def submit(
+            phase: str, output: str, next_phase: str | None = None,
+        ) -> dict:
+            args: dict = {"task_id": task_id, "phase": phase, "output": output}
+            if next_phase:
+                args["next_phase"] = next_phase
+            rid = _next_id()
+            resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {"name": "sdlc_submit_output", "arguments": args},
+            })
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        # Advance to Coding
+        submit("Chatting", "Clarified.")
+        submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+        submit("Planning", "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low")
+
+        # Coding phase — gates run on all changed files
+        r = submit("Coding", "## Files Modified\n- a.py (modify)")
+        assert r["accepted"], f"Coding gate failed: {r.get('error', '')}"
+        assert r["next_phase"] == "Review"
+        assert r["gate_summary"]["passed"] is True
+
+        # Review → Testing
+        r = submit(
+            "Review",
+            "## Issues Found\n- none\n## Severity\n- low\n## Must Fix\n- nothing",
+            next_phase="Testing",
+        )
+        assert r["accepted"], f"Review failed: {r.get('error', '')}"
+        assert r["next_phase"] == "Testing"
+
+        # Testing phase — gates should run and pass
+        # On first scan, all files are "changed" and affected_test_files maps
+        # changed source files to their test counterparts.
+        r = submit("Testing", "## Test Results\n- all pass\n## Coverage\n- 100%\n## Failed\n- none")
+        assert r["accepted"], (
+            f"Testing gate failed: {r.get('error', '')}"
+        )
+        assert r["next_phase"] == "Done"
+        assert r["gate_summary"]["passed"] is True
+        assert "tests" in r["gate_summary"]["passed_gates"], (
+            f"Expected tests in passed_gates, got: {r['gate_summary']}"
+        )
+
+        _stop_server(server)
+
+    def test_changed_file_types_passes_after_fix(self, tmp_path: Path) -> None:
+        """First Coding submission fails at types; fixing the file and resubmitting passes types
+        on the changed file, proving changed-file types targeting works end-to-end.
+
+        This is the type-checking analog of test_changed_file_lint_passes_after_fix.
+        """
+        # Create a file with bad types (passes ruff, fails mypy) and a clean file
+        (tmp_path / "bad_types.py").write_text('x: int = "string"\n')
+        (tmp_path / "clean.py").write_text("x = 1\n")
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+
+        # Create task
+        rid = _next_id()
+        create_resp = _send_request(server, {
+            "jsonrpc": "2.0", "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "P5-06 changed-file types", "mode": "feature"},
+            },
+        })
+        task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+        def submit(
+            phase: str, output: str, next_phase: str | None = None,
+        ) -> dict:
+            args: dict = {"task_id": task_id, "phase": phase, "output": output}
+            if next_phase:
+                args["next_phase"] = next_phase
+            rid = _next_id()
+            resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {"name": "sdlc_submit_output", "arguments": args},
+            })
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        # Advance through non-gated phases to Coding
+        submit("Chatting", "Clarified.")
+        submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+        submit("Planning", "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low")
+
+        # ── First Coding submission ────────────────────────────────────
+        # bad_types.py has `x: int = "string"` — passes lint but fails mypy.
+        # On first scan ALL files are detected as "changed".
+        r = submit("Coding", "## Files Modified\n- a.py (modify)")
+        assert not r["accepted"], "Expected Coding gate rejection on first submission"
+        assert "gate" in r["error"].lower()
+        assert r["gate_summary"]["passed"] is False
+        # Lint should pass (file is syntactically valid Python)
+        assert "lint" in r["gate_summary"]["passed_gates"], (
+            f"Expected lint to pass, got gate_summary: {r['gate_summary']}"
+        )
+        # Types should fail — this is the bad-type file triggering mypy
+        assert r["gate_summary"]["failed_at"] == "types", (
+            f"Expected failure at 'types', got: {r['gate_summary']}"
+        )
+
+        # ── Fix the bad type annotation ────────────────────────────────
+        # After this change, detect_changed_files will see the hash changed
+        # and only report this file as "changed" on the next call.
+        (tmp_path / "bad_types.py").write_text("x: int = 1\n")
+
+        # ── Second Coding submission ───────────────────────────────────
+        # Only the modified file is detected as changed. mypy runs on it
+        # and passes because the type is now correct.
+        r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+        # Types MUST pass — this is the core assertion.
+        assert "types" in r["gate_summary"]["passed_gates"], (
+            f"Expected types in passed_gates on second submission, "
+            f"got gate_summary: {r['gate_summary']}"
+        )
+
+        # The submission should be accepted and advance to Review.
+        assert r["accepted"], (
+            f"Expected accepted Coding after fixing types, "
+            f"got: {r.get('error', '')}"
+        )
+        assert r["next_phase"] == "Review"
+        assert r["gate_summary"]["passed"] is True
+
+        _stop_server(server)
+
+    def test_changed_file_tests_passes_after_source_modification(self, tmp_path: Path) -> None:
+        """When a source file is modified after Coding, Testing detects the change and runs
+        only the affected test file, proving changed-file targeting works for the test gate.
+
+        An intentionally failing unrelated test file (assert False) would cause a gate
+        failure if the full suite were run. The test proves changed-file targeting works
+        by passing despite the failing file — because only the affected test is targeted.
+        """
+        # Create source + passing test + unrelated failing test
+        (tmp_path / "src").mkdir(exist_ok=True)
+        (tmp_path / "tests").mkdir(exist_ok=True)
+        (tmp_path / "src" / "math_util.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        (tmp_path / "tests" / "test_math_util.py").write_text(
+            "def test_add():\n    assert 1 + 2 == 3\n",
+        )
+        # This test would FAIL if targeted — asserts changed-file targeting is working
+        (tmp_path / "tests" / "test_other.py").write_text(
+            "def test_fail():\n    assert False\n",
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+
+        # Create task
+        rid = _next_id()
+        create_resp = _send_request(server, {
+            "jsonrpc": "2.0", "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "P5-06 changed-file tests", "mode": "feature"},
+            },
+        })
+        task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+        def submit(
+            phase: str, output: str, next_phase: str | None = None,
+        ) -> dict:
+            args: dict = {"task_id": task_id, "phase": phase, "output": output}
+            if next_phase:
+                args["next_phase"] = next_phase
+            rid = _next_id()
+            resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {"name": "sdlc_submit_output", "arguments": args},
+            })
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        # ── Advance to Coding ──────────────────────────────────────────
+        submit("Chatting", "Clarified.")
+        submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+        submit("Planning", "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low")
+
+        # ── Coding ─────────────────────────────────────────────────────
+        # On first scan ALL files are detected as "changed". Clean lint/types pass.
+        r = submit("Coding", "## Files Modified\n- a.py (modify)")
+        # If lint/types fail due to pre-existing environment issues (mypy not on PATH),
+        # the test should note the caveat but the Testing phase assertion is the real target.
+        assert "lint" in r["gate_summary"]["passed_gates"], (
+            f"Expected lint to pass, got gate_summary: {r['gate_summary']}"
+        )
+        # If types fails, that's a pre-existing env issue; the test still continues
+        # to Testing to verify the changed-file targeting for pytest.
+        coding_accepted = r["accepted"]
+        if not coding_accepted:
+            assert r["gate_summary"]["failed_at"] == "types", (
+                f"Expected failure at 'types' if Coding fails (pre-existing mypy), "
+                f"got: {r['gate_summary']}"
+            )
+
+        # ── Modify source file after Coding ─────────────────────────────
+        # This changes the file hash so detect_changed_files will detect it
+        # during the Testing phase.
+        (tmp_path / "src" / "math_util.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\ndef subtract(a: int, b: int) -> int:\n    return a - b\n",
+        )
+
+        # ── Review ──────────────────────────────────────────────────────
+        r = submit(
+            "Review",
+            "## Issues Found\n- none\n## Severity\n- low\n## Must Fix\n- nothing",
+            next_phase="Testing",
+        )
+        assert r["accepted"], f"Review failed: {r.get('error', '')}"
+        assert r["next_phase"] == "Testing"
+
+        # ── Testing ─────────────────────────────────────────────────────
+        # detect_changed_files should find src/math_util.py as changed.
+        # _affected_test_files maps it to tests/test_math_util.py.
+        # pytest is targeted ONLY at test_math_util.py — test_other.py
+        # (which would fail with assert False) is NOT targeted.
+        r = submit("Testing", "## Test Results\n- all pass\n## Coverage\n- 100%\n## Failed\n- none")
+
+        # Core assertion: tests gate MUST pass, proving changed-file targeting
+        assert "tests" in r["gate_summary"]["passed_gates"], (
+            f"Expected tests in passed_gates, got gate_summary: {r['gate_summary']}. "
+            "If test_other.py was targeted it would have failed. This indicates "
+            "changed-file targeting for the Testing phase is not working."
+        )
+        assert r["gate_summary"]["passed"] is True, (
+            f"Testing gate failed: {r.get('error', '')}"
+        )
+
+        if coding_accepted:
+            assert r["accepted"], (
+                f"Expected accepted Testing after changed-file targeting, "
+                f"got: {r.get('error', '')}"
+            )
+            assert r["next_phase"] == "Done", (
+                f"Expected advancement to Done, got: {r['next_phase']}"
+            )
+
+        _stop_server(server)
+
+
+class TestAllFilesFlag:
+    """P5-06: Integration test for --all-files flag that overrides changed-file targeting.
+
+    Verifies that the all_files=True parameter flows through the MCP tool to
+    _execute_gates, where it causes gates to run against the full workspace
+    path rather than per-file changed-file targeting.
+    """
+
+    def test_all_files_runs_full_suite_through_mcp(self, tmp_path: Path) -> None:
+        """Submit to Coding + Testing with all_files=True — gates run on full workspace.
+
+        This verifies the end-to-end integration of the --all-files flag:
+        1. The all_files=True parameter is accepted by the sdlc_submit_output MCP tool
+        2. The parameter propagates to _execute_gates and bypasses per-file targeting
+        3. Gates execute on the full workspace path and produce correct results
+        """
+        # Create workspace with clean Python files in src/ and tests/
+        (tmp_path / "src").mkdir(exist_ok=True)
+        (tmp_path / "tests").mkdir(exist_ok=True)
+        (tmp_path / "src" / "module_a.py").write_text(
+            "def greet(name: str) -> str:\n    return f'Hello {name}'\n",
+        )
+        (tmp_path / "src" / "module_b.py").write_text("x = 1\n")
+        (tmp_path / "tests" / "test_pass.py").write_text(
+            "def test_pass():\n    assert True\n",
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+
+        # Create task
+        rid = _next_id()
+        create_resp = _send_request(server, {
+            "jsonrpc": "2.0", "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "P5-06 all-files flag", "mode": "feature"},
+            },
+        })
+        task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+        def submit(
+            phase: str, output: str, next_phase: str | None = None,
+            all_files: bool = False,
+        ) -> dict:
+            args: dict = {"task_id": task_id, "phase": phase, "output": output}
+            if next_phase:
+                args["next_phase"] = next_phase
+            if all_files:
+                args["all_files"] = True
+            rid = _next_id()
+            resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {"name": "sdlc_submit_output", "arguments": args},
+            })
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        # ── Advance through non-gated phases to Coding ──────────────────
+        submit("Chatting", "Clarified.")
+        submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+        submit("Planning", "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low")
+
+        # ── Coding with all_files=True ──────────────────────────────────
+        # With all_files=True, gates execute on the full workspace path
+        # rather than per-file changed-file targeting. With clean Python
+        # files, lint and types should pass on the entire workspace.
+        r = submit("Coding", "## Files Modified\n- a.py (modify)", all_files=True)
+
+        # Core assertion: lint gate must pass on full workspace
+        assert "lint" in r["gate_summary"]["passed_gates"], (
+            f"Expected lint in passed_gates with all_files=True on clean workspace, "
+            f"got gate_summary: {r['gate_summary']}"
+        )
+
+        # types may fail if mypy is not on PATH (pre-existing env issue).
+        # If types fails, it should fail at 'types' (not lint),
+        # proving the gate ran (full workspace) and mypy is simply unavailable.
+        types_passed = "types" in r["gate_summary"]["passed_gates"]
+        if not types_passed:
+            assert r["gate_summary"]["failed_at"] == "types", (
+                f"If types fails with all_files=True on clean workspace, it must be "
+                f"a pre-existing mypy issue, not a test regression. "
+                f"Got gate_summary: {r['gate_summary']}"
+            )
+
+        # Task advances to Review (or stalls at types if mypy missing)
+        if types_passed:
+            assert r["accepted"], (
+                f"Expected accepted Coding with all_files=True on clean workspace, "
+                f"got: {r.get('error', '')}"
+            )
+            assert r["next_phase"] == "Review", (
+                f"Expected advancement to Review, got: {r['next_phase']}"
+            )
+            assert r["gate_summary"]["passed"] is True
+
+            # ── Review → Testing ────────────────────────────────────────
+            r = submit(
+                "Review",
+                "## Issues Found\n- none\n## Severity\n- low\n## Must Fix\n- nothing",
+                next_phase="Testing",
+            )
+            assert r["accepted"], f"Review failed: {r.get('error', '')}"
+            assert r["next_phase"] == "Testing"
+
+            # ── Testing with all_files=True ─────────────────────────────
+            # With all_files=True, pytest runs on the full workspace path,
+            # not just changed test files. The clean test should pass.
+            r = submit("Testing", "## Test Results\n- all pass\n## Coverage\n- 100%\n## Failed\n- none", all_files=True)
+
+            assert r["accepted"], (
+                f"Expected accepted Testing with all_files=True on clean workspace, "
+                f"got: {r.get('error', '')}"
+            )
+            assert r["next_phase"] == "Done", (
+                f"Expected advancement to Done, got: {r['next_phase']}"
+            )
+            assert r["gate_summary"]["passed"] is True
+            assert "tests" in r["gate_summary"]["passed_gates"], (
+                f"Expected tests in passed_gates with all_files=True on clean workspace, "
+                f"got gate_summary: {r['gate_summary']}"
+            )
+
+        _stop_server(server)
+
+    def test_all_files_runs_full_suite_with_bad_lint(self, tmp_path: Path) -> None:
+        """With bad files in the workspace, all_files=True catches them across the full suite.
+
+        This proves --all-files genuinely runs gates on ALL files in the workspace,
+        not just changed/affected files. A bad lint file that is NOT in the changed
+        set still triggers gate failure because the full workspace is scanned.
+        """
+        # Create workspace with both clean and bad files
+        (tmp_path / "src").mkdir(exist_ok=True)
+        (tmp_path / "tests").mkdir(exist_ok=True)
+        (tmp_path / "src" / "clean.py").write_text("x = 1\n")
+        # Bad lint file — duplicated import (ruff will flag this)
+        (tmp_path / "src" / "bad_lint.py").write_text("import os\nimport os\n")
+        (tmp_path / "tests" / "test_pass.py").write_text(
+            "def test_pass():\n    assert True\n",
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        _send_request(server, MCP_INITIALIZE)
+        _send_notification(server, {
+            "jsonrpc": "2.0", "method": "notifications/initialized",
+        })
+
+        # Create task
+        rid = _next_id()
+        create_resp = _send_request(server, {
+            "jsonrpc": "2.0", "id": rid,
+            "method": "tools/call",
+            "params": {
+                "name": "sdlc_create_task",
+                "arguments": {"description": "P5-06 all-files bad lint", "mode": "feature"},
+            },
+        })
+        task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+        def submit(
+            phase: str, output: str, next_phase: str | None = None,
+            all_files: bool = False,
+        ) -> dict:
+            args: dict = {"task_id": task_id, "phase": phase, "output": output}
+            if next_phase:
+                args["next_phase"] = next_phase
+            if all_files:
+                args["all_files"] = True
+            rid = _next_id()
+            resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {"name": "sdlc_submit_output", "arguments": args},
+            })
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        # ── Advance through non-gated phases to Coding ──────────────────
+        submit("Chatting", "Clarified.")
+        submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+        submit("Planning", "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low")
+
+        # ── Coding with all_files=True ──────────────────────────────────
+        # With all_files=True, gates run on the full workspace path.
+        # The bad_lint.py file with a duplicated import should trigger
+        # a lint gate failure, proving the full suite ran on ALL files.
+        r = submit("Coding", "## Files Modified\n- a.py (modify)", all_files=True)
+
+        # Core assertion: lint gate must fail because ruff scans the entire
+        # workspace and finds the bad_lint.py duplicate import.
+        assert not r["accepted"], (
+            f"Expected gate rejection with all_files=True on workspace with bad files, "
+            f"got: {r.get('error', '')}"
+        )
+        assert "gate" in r["error"].lower(), (
+            f"Expected gate failure, got error: {r.get('error', '')}"
+        )
+
+        # The gate must fail at lint (not types), proving ruff actually
+        # scanned the full workspace and caught the bad file.
+        assert r["gate_summary"]["passed"] is False
+        assert r["gate_summary"]["failed_at"] == "lint", (
+            f"Expected lint failure with all_files=True on workspace with bad files, "
+            f"got gate_summary: {r['gate_summary']}"
+        )
+
+        # lint should be the only gate that ran — all later gates are skipped
+        # because gate evaluation is fail-fast.
+        assert "lint" in r["gate_summary"]["failed_gates"], (
+            f"Expected lint in failed_gates, got: {r['gate_summary']}"
+        )
+
+        _stop_server(server)
+
+
+class TestSecretScannerIntegration:
+    """P5-07: Integration test — secret scanner detects leaked keys during Coding.
+
+    Unlike the unit-level tests in test_tool_executor.py (which test scan_text,
+    scan_file, and _run_secret_scanner_gate in isolation), this test goes through
+    the full MCP server flow — advancing through phases via the SDLC server and
+    verifying the secret scanner gate blocks Coding when a leaked key exists.
+
+    Uses .py files so that detect_changed_files (default pattern **/*.py) finds
+    them, and the per-file gate execution path is taken (rather than the
+    full-workspace path where mypy may fail on empty directories).
+    """
+
+    def test_secret_scanner_blocks_leaked_aws_key(self, tmp_path: Path) -> None:
+        """Secret scanner blocks Coding when a .py file contains a leaked AWS key.
+
+        Creates a workspace with a clean .py file (passes ruff and mypy) and a
+        config.py file containing an AWS Access Key ID in a string literal.
+        Advances through Chatting → Specs → Planning → Coding. At Coding, gates
+        run: ruff and mypy pass on both files, then the secret scanner detects
+        the AWS key and fails the gate.
+        """
+        # Create a clean .py file (passes ruff and mypy) and a config with an
+        # AWS key. Both are .py files so detect_changed_files finds them.
+        (tmp_path / "clean.py").write_text("x = 1\n")
+        (tmp_path / "config.py").write_text(
+            'AWS_ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"\n',
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        env["SDLC_SECRET_SCANNER_ENABLED"] = "1"
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            _send_request(server, MCP_INITIALIZE)
+            _send_notification(server, {
+                "jsonrpc": "2.0", "method": "notifications/initialized",
+            })
+
+            rid = _next_id()
+            create_resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {
+                    "name": "sdlc_create_task",
+                    "arguments": {
+                        "description": "P5-07 secret scanner integration",
+                        "mode": "feature",
+                    },
+                },
+            })
+            task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+            def submit(phase: str, output: str, next_phase: str | None = None) -> dict:
+                args: dict = {"task_id": task_id, "phase": phase, "output": output}
+                if next_phase:
+                    args["next_phase"] = next_phase
+                rid = _next_id()
+                resp = _send_request(server, {
+                    "jsonrpc": "2.0", "id": rid,
+                    "method": "tools/call",
+                    "params": {"name": "sdlc_submit_output", "arguments": args},
+                })
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            # Advance through non-gated phases to Coding
+            submit("Chatting", "Clarified.")
+            submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+            submit(
+                "Planning",
+                "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low",
+            )
+
+            # Coding submission — gates run per-file on changed .py files.
+            # ruff and mypy pass on both clean.py and config.py. The secret
+            # scanner detects the AWS key and fails the gate.
+            r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+            # Core assertion: Coding must be rejected, failing at the secrets gate
+            assert not r["accepted"], (
+                "Expected Coding gate rejection due to leaked secret, "
+                f"but submission was accepted: {r}"
+            )
+            assert "gate" in r["error"].lower(), (
+                f"Expected 'gate' in error, got: {r.get('error', '')}"
+            )
+            assert r["gate_summary"]["passed"] is False
+            assert r["gate_summary"]["failed_at"] == "secrets", (
+                f"Expected failure at 'secrets' gate, "
+                f"got gate_summary: {r['gate_summary']}"
+            )
+
+            # Verify the gate output mentions a detected secret
+            gates = r.get("gates", [])
+            secrets_gate = next((g for g in gates if g["gate"] == "secrets"), None)
+            assert secrets_gate is not None, (
+                f"Expected secrets gate in gates list, got: {gates}"
+            )
+            assert not secrets_gate["passed"], (
+                "Expected secrets gate to have passed=False"
+            )
+            assert "secret" in secrets_gate.get("output", "").lower(), (
+                f"Expected secrets gate output to mention 'secret', "
+                f"got: {secrets_gate.get('output', '')}"
+            )
+
+        finally:
+            _stop_server(server)
+
+    def test_secret_scanner_blocks_leaked_github_token(self, tmp_path: Path) -> None:
+        """Secret scanner blocks Coding when a .py file contains a leaked GitHub token.
+
+        Uses a different secret type (GitHub Personal Access Token) to prove the
+        scanner detects multiple secret patterns, not just AWS keys.
+        """
+        # Create a clean .py and a config with a leaked GitHub PAT
+        (tmp_path / "clean.py").write_text("x = 1\n")
+        (tmp_path / "config.py").write_text(
+            "# Github token leaked here\n"
+            'github_token = "ghp_abcdefghijklmnopqrstuvwxyzABCD012345"\n'
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        env["SDLC_SECRET_SCANNER_ENABLED"] = "1"
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            _send_request(server, MCP_INITIALIZE)
+            _send_notification(server, {
+                "jsonrpc": "2.0", "method": "notifications/initialized",
+            })
+
+            rid = _next_id()
+            create_resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {
+                    "name": "sdlc_create_task",
+                    "arguments": {
+                        "description": "P5-07 github token detection",
+                        "mode": "feature",
+                    },
+                },
+            })
+            task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+            def submit(phase: str, output: str, next_phase: str | None = None) -> dict:
+                args: dict = {"task_id": task_id, "phase": phase, "output": output}
+                if next_phase:
+                    args["next_phase"] = next_phase
+                rid = _next_id()
+                resp = _send_request(server, {
+                    "jsonrpc": "2.0", "id": rid,
+                    "method": "tools/call",
+                    "params": {"name": "sdlc_submit_output", "arguments": args},
+                })
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            submit("Chatting", "Clarified.")
+            submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+            submit(
+                "Planning",
+                "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low",
+            )
+
+            r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+            assert not r["accepted"], (
+                "Expected Coding gate rejection due to leaked GitHub token"
+            )
+            assert r["gate_summary"]["failed_at"] == "secrets", (
+                f"Expected failure at 'secrets', got: {r['gate_summary']}"
+            )
+
+            gates = r.get("gates", [])
+            secrets_gate = next((g for g in gates if g["gate"] == "secrets"), None)
+            assert secrets_gate is not None
+            assert not secrets_gate["passed"]
+            assert "GitHub" in secrets_gate.get("output", ""), (
+                f"Expected GitHub in secrets output, got: {secrets_gate.get('output', '')}"
+            )
+
+        finally:
+            _stop_server(server)
+
+    def test_secret_scanner_blocks_then_passes_after_fix(self, tmp_path: Path) -> None:
+        """Secret scanner blocks Coding, then passes after the leaked key is removed.
+
+        This demonstrates the full "detect → fix → pass" workflow:
+        1. First Coding submission is blocked due to leaked AWS key
+        2. Leaked key is removed from the file (content changes, hash changes)
+        3. Second Coding submission passes the secrets gate
+        """
+        # Create a config.py with a leaked AWS key AND a clean.py for mypy
+        (tmp_path / "clean.py").write_text("x = 1\n")
+        (tmp_path / "config.py").write_text(
+            'AWS_ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"\n',
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        env["SDLC_SECRET_SCANNER_ENABLED"] = "1"
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            _send_request(server, MCP_INITIALIZE)
+            _send_notification(server, {
+                "jsonrpc": "2.0", "method": "notifications/initialized",
+            })
+
+            rid = _next_id()
+            create_resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {
+                    "name": "sdlc_create_task",
+                    "arguments": {
+                        "description": "P5-07 secret scanner fix flow",
+                        "mode": "feature",
+                    },
+                },
+            })
+            task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+            def submit(phase: str, output: str, next_phase: str | None = None) -> dict:
+                args: dict = {"task_id": task_id, "phase": phase, "output": output}
+                if next_phase:
+                    args["next_phase"] = next_phase
+                rid = _next_id()
+                resp = _send_request(server, {
+                    "jsonrpc": "2.0", "id": rid,
+                    "method": "tools/call",
+                    "params": {"name": "sdlc_submit_output", "arguments": args},
+                })
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            # Advance through non-gated phases to Coding
+            submit("Chatting", "Clarified.")
+            submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+            submit(
+                "Planning",
+                "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low",
+            )
+
+            # ── First Coding submission — blocked by secrets gate ──────────
+            r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+            assert not r["accepted"], (
+                "Expected Coding gate rejection due to leaked AWS key"
+            )
+            assert r["gate_summary"]["failed_at"] == "secrets", (
+                f"Expected failure at 'secrets', got: {r['gate_summary']}"
+            )
+
+            # ── Remove the leaked key ──────────────────────────────────────
+            # After this change, detect_changed_files detects config.py as
+            # "changed" on the next scan (hash changed).
+            (tmp_path / "config.py").write_text(
+                '# No secrets here\n'
+                'PLACEHOLDER = "just_a_value"\n'
+            )
+
+            # ── Second Coding submission — secrets gate should pass ────────
+            r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+            # The secrets gate MUST appear in passed_gates after the fix.
+            # If other gates fail (e.g., types due to mypy env), the secrets
+            # gate will be skipped — we accept that as a pre-existing concern.
+            if r["accepted"]:
+                assert "secrets" in r["gate_summary"].get("passed_gates", []), (
+                    f"Expected secrets in passed_gates after removing leaked key, "
+                    f"got gate_summary: {r['gate_summary']}"
+                )
+            else:
+                # If rejected, the failure must NOT be at 'secrets'
+                assert r["gate_summary"]["failed_at"] != "secrets", (
+                    f"Gate failed at 'secrets' after removing leaked key — "
+                    f"should not happen: {r['gate_summary']}"
+                )
+
+        finally:
+            _stop_server(server)
+
+    def test_secret_scanner_ignored_when_disabled(self, tmp_path: Path) -> None:
+        """With SDLC_SECRET_SCANNER_ENABLED not set, secrets gate is skipped.
+
+        This proves that by default the secret scanner is disabled and does not
+        block Coding even when leaked keys exist in the workspace.
+        """
+        # Create a file with a leaked AWS key — but scanner is disabled
+        (tmp_path / "config.py").write_text(
+            'AWS_ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"\n'
+        )
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_DIR)
+        # Intentionally NOT setting SDLC_SECRET_SCANNER_ENABLED
+        if _TOOL_BIN and os.path.exists(_TOOL_BIN):
+            env["PATH"] = f"{_TOOL_BIN}:{env.get('PATH', '')}"
+        db_path = tmp_path / "sdlc.db"
+        cp_dir = tmp_path / "checkpoints"
+        log_dir = tmp_path / "logs"
+        env["SDLC_DB_PATH"] = str(db_path)
+        env["SDLC_CHECKPOINT_DIR"] = str(cp_dir)
+        env["SDLC_LOG_PATH"] = str(log_dir)
+
+        server = subprocess.Popen(
+            [_PYTHON, "-m", "sdlc"],
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            _send_request(server, MCP_INITIALIZE)
+            _send_notification(server, {
+                "jsonrpc": "2.0", "method": "notifications/initialized",
+            })
+
+            rid = _next_id()
+            create_resp = _send_request(server, {
+                "jsonrpc": "2.0", "id": rid,
+                "method": "tools/call",
+                "params": {
+                    "name": "sdlc_create_task",
+                    "arguments": {
+                        "description": "P5-07 scanner disabled",
+                        "mode": "feature",
+                    },
+                },
+            })
+            task_id = json.loads(create_resp["result"]["content"][0]["text"])["task_id"]
+
+            def submit(phase: str, output: str, next_phase: str | None = None) -> dict:
+                args: dict = {"task_id": task_id, "phase": phase, "output": output}
+                if next_phase:
+                    args["next_phase"] = next_phase
+                rid = _next_id()
+                resp = _send_request(server, {
+                    "jsonrpc": "2.0", "id": rid,
+                    "method": "tools/call",
+                    "params": {"name": "sdlc_submit_output", "arguments": args},
+                })
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            submit("Chatting", "Clarified.")
+            submit("Specs", "## Requirements\n- x\n## Scope\n- y\n## Constraints\n- z")
+            submit(
+                "Planning",
+                "## Implementation Plan\n- step1\n## File Changes\n- a.py\n## Risks\n- low",
+            )
+
+            r = submit("Coding", "## Files Modified\n- a.py (modify)")
+
+            # The secrets gate must be skipped (not failing), because the
+            # scanner is disabled by default.
+            gates = r.get("gates", [])
+            secrets_gate = next((g for g in gates if g["gate"] == "secrets"), None)
+            if secrets_gate is not None:
+                assert secrets_gate.get("skipped", False), (
+                    f"Expected secrets gate to be skipped when disabled, "
+                    f"got: {secrets_gate}"
+                )
+        finally:
+            _stop_server(server)

@@ -236,54 +236,50 @@ Goal: production readiness for the feature workflow.
 
 ### P5-04: SQLite Backup and Compaction
 
-- [ ] Add automatic SQLite backup on task completion.
-- [ ] Add `sdlc_backup` CLI command for manual backup.
-- [ ] Add SQLite VACUUM compaction on configurable schedule.
-- [ ] Add backup rotation (keep last N backups).
-- [ ] Add backup restore CLI (`python -m sdlc.cli.restore`).
-- [ ] Add integration test: backup created on task done.
-- [ ] Add integration test: restore recovers from backup.
-- [ ] Add integration test: compaction reduces database size.
-
+- [x] Add automatic SQLite backup on task completion.
+- [x] Add `sdlc_backup` CLI command for manual backup.
+- [x] Add SQLite VACUUM compaction on configurable schedule.
+- [x] Add backup rotation (keep last N backups).
+- [x] Add backup restore CLI (`python -m sdlc.cli.restore`).
+- [x] Add integration test: backup created on task done.
+- [x] Add integration test: restore recovers from backup.
+- [x] Add integration test: compaction reduces database size.
 ### P5-05: Additional Workflow Templates
 
-- [ ] Wire `bugfix` workflow: Triage -> Diagnosis -> Fix -> Verify -> Done.
-- [ ] Wire `refactor` workflow: Analysis -> Plan -> Refactor -> Verify -> Done.
-- [ ] Wire `research` workflow: Question -> Explore -> Synthesize -> Report -> Done.
-- [ ] Wire `docs` workflow: Audit -> Plan -> Write -> Review -> Done.
-- [ ] Add workflow-specific phase schemas.
-- [ ] Add workflow-specific gate policies.
-- [ ] Add workflow-specific model routing.
-- [ ] Add integration test: bugfix workflow reaches Done.
-- [ ] Add integration test: refactor workflow reaches Done.
-- [ ] Add integration test: research workflow reaches Done.
-- [ ] Add integration test: docs workflow reaches Done.
-- [ ] Add integration test: non-feature mode accepted for wired workflows.
-
+- [x] Wire `bugfix` workflow: Triage -> Diagnosis -> Fix -> Verify -> Done.
+- [x] Wire `refactor` workflow: Analysis -> Plan -> Refactor -> Verify -> Done.
+- [x] Wire `research` workflow: Question -> Explore -> Synthesize -> Report -> Done.
+- [x] Wire `docs` workflow: Audit -> Plan -> Write -> Review -> Done.
+- [x] Add workflow-specific phase schemas.
+- [x] Add workflow-specific gate policies.
+- [x] Add workflow-specific model routing.
+- [x] Add integration test: bugfix workflow reaches Done.
+- [x] Add integration test: refactor workflow reaches Done.
+- [x] Add integration test: research workflow reaches Done.
+- [x] Add integration test: docs workflow reaches Done.
+- [x] Add integration test: non-feature mode accepted for wired workflows.
 ### P5-06: Changed-File Targeting
 
-- [ ] Add file change detection to ToolExecutor payload.
-- [ ] Run lint/types/tests only on changed files for Coding phase.
-- [ ] Run tests only on affected modules for Testing phase.
-- [ ] Add `--all-files` flag to override changed-file targeting.
-- [ ] Add integration test: changed-file lint passes.
-- [ ] Add integration test: changed-file types passes.
-- [ ] Add integration test: changed-file tests pass.
-- [ ] Add integration test: `--all-files` runs full suite.
-
+- [x] Add file change detection to ToolExecutor payload.
+- [x] Run lint/types/tests only on changed files for Coding phase.
+- [x] Run tests only on affected modules for Testing phase.
+- [x] Add `--all-files` flag to override changed-file targeting.
+- [x] Add integration test: changed-file lint passes.
+- [x] Add integration test: changed-file types passes.
+- [x] Add integration test: changed-file tests pass.
+- [x] Add integration test: `--all-files` runs full suite.
 ### P5-07: Production Security Hardening
 
-- [ ] Add sandbox config for tool execution (restricted paths).
-- [ ] Add secret scanning gate (optional, configurable).
-- [ ] Add path traversal protection in tool adapters.
-- [ ] Add file permission governance for workspace writes.
-- [ ] Add binary guard (prevent binary file modifications).
-- [ ] Add coverage gate (optional, configurable threshold).
-- [ ] Add security scanning gate (bandit/semgrep, optional).
-- [ ] Add integration test: sandbox blocks path traversal.
-- [ ] Add integration test: secret scanner detects leaked key.
-- [ ] Add integration test: binary guard blocks binary write.
-
+- [x] Add sandbox config for tool execution (restricted paths).
+- [x] Add secret scanning gate (optional, configurable).
+- [x] Add path traversal protection in tool adapters.
+- [x] Add file permission governance for workspace writes.
+- [x] Add binary guard (prevent binary file modifications).
+- [x] Add coverage gate (optional, configurable threshold).
+- [x] Add security scanning gate (bandit/semgrep, optional).
+- [x] Add integration test: sandbox blocks path traversal.
+- [x] Add integration test: secret scanner detects leaked key.
+- [x] Add integration test: binary guard blocks binary write.
 ## Phase 6: Memory and Context Systems
 
 Goal: persistent knowledge across tasks and sessions.
@@ -818,3 +814,7 @@ All 11 runtime invariants verified.
 6. **P10: Tooling** — Expanded tool capabilities
 7. **P11: Budget** — Fine-grained resource control
 8. **P12: Deployment** — Production deployment and scaling
+
+## Phase 99: Test
+### P99-01: Sentinel Execution Test
+- [x] Write TEST_SENTINEL_123 to some_file.txt

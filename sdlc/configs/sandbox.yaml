@@ -1,0 +1,30 @@
+# Sandbox configuration for tool execution.
+# Controls which paths tools (ruff, mypy, pytest, etc.) are allowed to operate on.
+# When enabled, denied_paths are blocked entirely; readonly_paths are restricted
+# from tool modification; writable_paths define the allowed working zone.
+#
+# This file is loaded by ToolExecutor.load_sandbox_config() at startup.
+# Paths can be absolute or relative; relative paths are resolved against
+# the SDLC package root.
+
+enabled: false
+
+# Paths completely forbidden for any tool operation.
+# Tools will receive PermissionError when trying to operate on these paths.
+denied_paths:
+  - /etc
+  - /sys
+  - /proc
+  - /dev
+
+# Paths that tools may read but not modify.
+# These are combined with denied_paths for the full restricted set.
+readonly_paths:
+  - /usr
+  - /nix/store
+
+# Paths that tools are allowed to read and write freely.
+# Tools operating outside these paths AND outside denied/readonly paths
+# will be blocked when sandbox is enabled.
+writable_paths:
+  - /tmp

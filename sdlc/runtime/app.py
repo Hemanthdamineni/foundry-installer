@@ -23,6 +23,7 @@ from sdlc.engine.phase_graph import PhaseGraph
 from sdlc.exceptions import ConfigError
 from sdlc.log import bootstrap_logging, get_logger
 from sdlc.models import Checkpoint, IndexConfig, Task, WriteOp
+from sdlc.runtime.permission_governor import FilePermissionGovernor
 from sdlc.runtime.pipelines.default import IndexPipeline
 from sdlc.runtime.store_sqlite import SqliteStore
 from sdlc.runtime.tool_executor import ToolExecutor
@@ -199,14 +200,39 @@ async def lifespan(_server: FastMCP) -> AsyncIterator[SDLCAppContext]:
     )
     logger = get_logger("app")
 
-    graph = PhaseGraph(settings.load_phase_graph("feature"))
+    feature_graph = PhaseGraph(settings.load_phase_graph("feature"))
+    bugfix_graph = PhaseGraph(settings.load_phase_graph("bugfix"))
+    refactor_graph = PhaseGraph(settings.load_phase_graph("refactor"))
+    research_graph = PhaseGraph(settings.load_phase_graph("research"))
+    docs_graph = PhaseGraph(settings.load_phase_graph("docs"))
     model_routing = settings.load_model_routing()
-    _validate_model_routing(graph, model_routing)
+    _validate_model_routing(feature_graph, model_routing)
+    _validate_model_routing(bugfix_graph, model_routing)
+    _validate_model_routing(refactor_graph, model_routing)
+    _validate_model_routing(research_graph, model_routing)
+    _validate_model_routing(docs_graph, model_routing)
+
+    # Use feature graph as primary/default; bugfix/refactor/research/docs for tasks with those modes
+    graph = feature_graph
+    graphs: dict[str, PhaseGraph] = {
+        "feature": feature_graph,
+        "bugfix": bugfix_graph,
+        "refactor": refactor_graph,
+        "research": research_graph,
+        "docs": docs_graph,
+    }
 
     store = SqliteStore(settings.resolve_runtime_path(settings.db_path))
     await store.initialize()
     policy = ExecutionPolicy()
     orchestrator = OrchestratorFSM(graph, policy)
+    orchestrators: dict[str, OrchestratorFSM] = {
+        "feature": orchestrator,
+        "bugfix": OrchestratorFSM(bugfix_graph, policy),
+        "refactor": OrchestratorFSM(refactor_graph, policy),
+        "research": OrchestratorFSM(research_graph, policy),
+        "docs": OrchestratorFSM(docs_graph, policy),
+    }
     checkpoint_mgr = CheckpointManager(settings.resolve_runtime_path(settings.checkpoint_dir))
 
     acervo: Acervo | None = None
@@ -242,7 +268,45 @@ async def lifespan(_server: FastMCP) -> AsyncIterator[SDLCAppContext]:
         tracer=tracer,
     )
 
-    tool_executor = ToolExecutor(default_timeout_s=30.0, max_retries=1)
+    tool_executor = ToolExecutor(
+        default_timeout_s=30.0,
+        max_retries=1,
+    )
+    tool_executor.configure_sandbox(
+        enabled=settings.sandbox.enabled,
+        denied_paths=list(settings.sandbox.denied_paths),
+        readonly_paths=list(settings.sandbox.readonly_paths),
+        writable_paths=list(settings.sandbox.writable_paths),
+    )
+
+    # Override with YAML-based sandbox config if the file exists.
+    # The sandbox.yaml provides a richer, file-based configuration with
+    # restricted paths for tool execution (denied, readonly, writable).
+    sandbox_config_path = settings.resolve_config_path("sandbox.yaml")
+    if sandbox_config_path.exists():
+        tool_executor.load_sandbox_config(str(sandbox_config_path))
+        logger.info(
+            "Sandbox configuration loaded from %s",
+            sandbox_config_path,
+            extra={
+                "sandbox_enabled": tool_executor._sandbox_enabled,
+                "denied_paths": tool_executor._denied_paths,
+                "readonly_paths": tool_executor._readonly_paths,
+                "writable_paths": tool_executor._writable_paths,
+            },
+        )
+
+    # File permission governance for workspace writes.
+    # A governor with default-allow is used so existing workflows are not disrupted.
+    # Set sandbox.yaml permission_rules or configure programmatically to enable
+    # stricter governance (e.g. default-deny with explicit allow rules).
+    permission_governor = FilePermissionGovernor(default_deny=False)
+    tool_executor.set_permission_governor(permission_governor)
+    logger.info(
+        "File permission governor initialized",
+        extra=permission_governor.stats(),
+    )
+
     tool_executor.register(RuffAdapter())
     tool_executor.register(MypyAdapter())
     tool_executor.register(PytestAdapter())
@@ -256,13 +320,20 @@ async def lifespan(_server: FastMCP) -> AsyncIterator[SDLCAppContext]:
             )
 
     tool_gate = ToolGate(
-        gate_order=[("lint", "ruff"), ("types", "mypy"), ("tests", "pytest")],
+        gate_order=[
+            ("lint", "ruff"),
+            ("types", "mypy"),
+            ("tests", "pytest"),
+            ("coverage", "coverage"),
+            ("secrets", "secret_scanner"),
+        ],
     )
     tool_gate.add_exception("Coding", "tests")
+    tool_gate.add_exception("Coding", "coverage")
     tool_gate.add_exception("Testing", "lint")
     tool_gate.add_exception("Testing", "types")
     for phase in ("Chatting", "Specs", "Planning", "Review"):
-        for gate in ("lint", "types", "tests"):
+        for gate in ("lint", "types", "tests", "coverage", "secrets"):
             tool_gate.add_exception(phase, gate)
 
     logger.info("ToolExecutor and ToolGate initialized", extra={
@@ -319,6 +390,8 @@ async def lifespan(_server: FastMCP) -> AsyncIterator[SDLCAppContext]:
             "mode": "feature",
             "judge_prompts": judge_prompts,
             "workspace_path": str(Path.cwd()),
+            "graphs": graphs,
+            "orchestrators": orchestrators,
         },
     )
     try:
@@ -339,10 +412,10 @@ async def sdlc_create_task(
     mode: str = "feature",
     ctx: Context[Any, Any, Any] | None = None,
 ) -> dict[str, str]:
-    if mode != "feature":
+    if mode not in ("feature", "bugfix", "refactor", "research", "docs"):
         msg = (
-            f"Unsupported mode: '{mode}'. Only 'feature' workflow is supported "
-            "in MVP. Other modes (bugfix, refactor, research, docs) are deferred."
+            f"Unsupported mode: '{mode}'. Only 'feature', 'bugfix', 'refactor', 'research', "
+            "and 'docs' workflows are supported."
         )
         raise ValueError(msg)
     sdlc_ctx = _require_context(ctx)
@@ -365,10 +438,16 @@ async def sdlc_get_next_action(
     ctx: Context[Any, Any, Any] | None = None,
 ) -> dict[str, Any]:
     sdlc_ctx = _require_context(ctx)
+    raw = await sdlc_ctx.store.get_task(task_id)
+    if raw is None:
+        return {"error": f"Task not found: {task_id}"}
+    task = Task(**raw)
+    orchestrators: dict = sdlc_ctx.config.get("orchestrators", {})
+    orchestrator = orchestrators.get(task.mode, sdlc_ctx.orchestrator)
     return await phase_tools.get_next_action(
         sdlc_ctx.store,
         sdlc_ctx.checkpoint_mgr,
-        sdlc_ctx.orchestrator,
+        orchestrator,
         task_id,
         sdlc_ctx.model_routing,
         tracer=sdlc_ctx.tracer,
@@ -382,13 +461,20 @@ async def sdlc_submit_output(
     phase: str,
     output: str,
     next_phase: str | None = None,
+    all_files: bool = False,
     ctx: Context[Any, Any, Any] | None = None,
 ) -> dict[str, Any]:
     sdlc_ctx = _require_context(ctx)
+    raw = await sdlc_ctx.store.get_task(task_id)
+    if raw is None:
+        return {"accepted": False, "error": f"Task not found: {task_id}"}
+    task = Task(**raw)
+    orchestrators: dict = sdlc_ctx.config.get("orchestrators", {})
+    orchestrator = orchestrators.get(task.mode, sdlc_ctx.orchestrator)
     return await phase_tools.submit_output(
         sdlc_ctx.store,
         sdlc_ctx.checkpoint_mgr,
-        sdlc_ctx.orchestrator,
+        orchestrator,
         sdlc_ctx.policy,
         sdlc_ctx.write_queue,
         task_id,
@@ -402,6 +488,7 @@ async def sdlc_submit_output(
         tool_executor=sdlc_ctx.tool_executor,
         tool_gate=sdlc_ctx.tool_gate,
         workspace_path=str(sdlc_ctx.config.get("workspace_path", ".")),
+        all_files=all_files,
     )
 
 
@@ -432,7 +519,13 @@ async def sdlc_get_status(
     ctx: Context[Any, Any, Any] | None = None,
 ) -> dict[str, Any]:
     sdlc_ctx = _require_context(ctx)
-    return await task_tools.get_status(sdlc_ctx.store, sdlc_ctx.graph, task_id)
+    raw = await sdlc_ctx.store.get_task(task_id)
+    if raw is None:
+        return {"error": f"Task not found: {task_id}"}
+    task = Task(**raw)
+    graphs: dict = sdlc_ctx.config.get("graphs", {})
+    graph = graphs.get(task.mode, sdlc_ctx.graph)
+    return await task_tools.get_status(sdlc_ctx.store, graph, task_id)
 
 
 @app.tool()

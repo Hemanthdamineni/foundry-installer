@@ -1,5 +1,0 @@
-{
-  "task_id": "P5-04-003",
-  "title": "Add SQLite VACUUM compaction on configurable schedule.",
-  "status": "pending"
-}

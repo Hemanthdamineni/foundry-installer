@@ -40,13 +40,5 @@ node_modules/
 # Logs
 *.log
 
-# Archives & Backups
-*.zip
-.backups/
-archive/
-latest/
-Test/
-
 # Misc
 .codex
-.sdlc/

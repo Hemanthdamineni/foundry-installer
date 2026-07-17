@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 MAX_GATE_RETRY_CEILING = int(os.environ.get("SDLC_MAX_GATE_RETRY_CEILING", "3"))
@@ -22,6 +23,7 @@ from sdlc.models import (
     TaskStatus,
     WriteOp,
 )
+from sdlc.runtime import coverage_gate, secret_scanner, security_gate
 from sdlc.runtime.tool_executor import ToolResult
 from sdlc.runtime.tool_gate import GateResult
 
@@ -203,6 +205,118 @@ def _map_to_gate_result(
     )
 
 
+async def _run_secret_scanner_gate(
+    gate_name: str,
+    payload: dict[str, object],
+    workspace_path: str,
+) -> GateResult:
+    """Run the built-in secret scanner gate.
+
+    Returns a GateResult with findings if secrets are detected, or a skipped
+    result when the scanner is disabled via ``SDLC_SECRET_SCANNER_ENABLED``.
+    """
+    import os as _os
+
+    if not secret_scanner.is_enabled():
+        return GateResult(
+            gate=gate_name,
+            tool="secret_scanner",
+            passed=True,
+            skipped=True,
+            skip_reason="Secret scanner disabled (set SDLC_SECRET_SCANNER_ENABLED=1 to enable)",
+        )
+
+    path_val = payload.get("path", workspace_path)
+    path_str = str(path_val) if not isinstance(path_val, str) else path_val
+
+    if _os.path.isfile(path_str):
+        findings = secret_scanner.scan_file(path_str)
+    elif _os.path.isdir(path_str):
+        changed = payload.get("changed_files", None)
+        if isinstance(changed, list) and changed:
+            full = [_os.path.join(path_str, cf) for cf in changed]
+            findings = secret_scanner.scan_files(full)
+        else:
+            findings = secret_scanner.scan_directory(path_str)
+    else:
+        findings = []
+
+    if not findings:
+        return GateResult(
+            gate=gate_name,
+            tool="secret_scanner",
+            passed=True,
+            output="No secrets detected.",
+            duration_ms=0.0,
+        )
+
+    # Summarise findings
+    by_sev: dict[str, int] = {}
+    for f in findings:
+        sev = f.get("severity", "medium")
+        by_sev[sev] = by_sev.get(sev, 0) + 1
+
+    critical = by_sev.get("critical", 0)
+    high = by_sev.get("high", 0)
+    total = len(findings)
+
+    detail_lines: list[str] = []
+    for f in findings[:20]:  # limit detail output
+        detail_lines.append(
+            f"  {f.get('file', '')}:{f.get('line', 0)} [{f.get('severity', '?')}] "
+            f"{f.get('type', 'Unknown')}: {f.get('match', '')}"
+        )
+    output = (
+        f"Found {total} potential secret(s) "
+        f"({critical} critical, {high} high)\n" + "\n".join(detail_lines)
+    )
+    if len(findings) > 20:
+        output += f"\n  ... and {len(findings) - 20} more finding(s)"
+
+    return GateResult(
+        gate=gate_name,
+        tool="secret_scanner",
+        passed=False,
+        output=output[:2000],
+        errors=f"{total} secret(s) detected",
+        duration_ms=0.0,
+    )
+
+
+async def _run_coverage_gate(
+    gate_name: str,
+    workspace_path: str,
+) -> GateResult:
+    """Run the optional, configurable coverage gate.
+
+    Delegates to :func:`coverage_gate.run_coverage_gate` which handles
+    enable/disable checks, tool availability, threshold configuration,
+    and the actual coverage measurement.
+
+    Returns a ``GateResult`` — skipped when disabled or unavailable,
+    passed when coverage meets the threshold, or failed with a
+    ``permanent`` failure class otherwise.
+    """
+    return await coverage_gate.run_coverage_gate(gate_name, workspace_path)
+
+
+async def _run_security_gate(
+    gate_name: str,
+    workspace_path: str,
+) -> GateResult:
+    """Run the optional, configurable security scanning gate.
+
+    Delegates to :func:`security_gate.run_security_gate` which handles
+    enable/disable checks, tool availability, tool selection, severity
+    filtering, and the actual semgrep/bandit scan.
+
+    Returns a ``GateResult`` — skipped when disabled or unavailable,
+    passed when no issues above the severity threshold are found, or
+    failed with a ``permanent`` failure class otherwise.
+    """
+    return await security_gate.run_security_gate(gate_name, workspace_path)
+
+
 async def _execute_gates(
     tool_executor: ToolExecutor,
     tool_gate: ToolGate,
@@ -210,19 +324,51 @@ async def _execute_gates(
     task_id: str,
     phase: str,
     workspace_path: str,
+    *,
+    all_files: bool = False,
 ) -> GateSequenceResult:
+    changed_files = tool_executor.detect_changed_files(workspace_path)
     payload: dict[str, object] = {
         "task_id": task_id,
         "phase": phase,
         "path": workspace_path,
         "timeout_s": 30,
+        "changed_files": changed_files,
     }
+
+    # When all_files is set, override changed-file targeting and run gates
+    # against the full workspace rather than only changed files.
+    if not all_files:
+        # During Coding/Testing phases with detected changes, run each gate
+        # tool on changed/affected files individually rather than the full workspace.
+        # For the Testing phase, also include test files that correspond to
+        # changed source modules.
+        if phase == "Coding" and changed_files:
+            return await _execute_gates_on_changed(
+                tool_executor, tool_gate, gates, task_id, phase, workspace_path,
+                changed_files, payload,
+            )
+
+        if phase == "Testing" and changed_files:
+            affected = sorted(set(changed_files) | set(_affected_test_files(changed_files, workspace_path)))
+            return await _execute_gates_on_changed(
+                tool_executor, tool_gate, gates, task_id, phase, workspace_path,
+                affected, payload,
+            )
+
     gate_results: list[GateResult] = []
     for gate_name, tool_name in gates:
-        tool_result = await tool_executor.execute(tool_name, payload)
-        gate_result = _map_to_gate_result(gate_name, tool_name, tool_result)
+        if tool_name == "secret_scanner":
+            gate_result = await _run_secret_scanner_gate(gate_name, payload, workspace_path)
+        elif tool_name == "coverage":
+            gate_result = await _run_coverage_gate(gate_name, workspace_path)
+        elif tool_name == "semgrep":
+            gate_result = await _run_security_gate(gate_name, workspace_path)
+        else:
+            tool_result = await tool_executor.execute(tool_name, payload)
+            gate_result = _map_to_gate_result(gate_name, tool_name, tool_result)
         gate_results.append(gate_result)
-        if not tool_result.passed:
+        if not gate_result.passed and not gate_result.skipped:
             remaining = gates[len(gate_results):]
             for rem_gate_name, rem_tool_name in remaining:
                 gate_results.append(
@@ -236,6 +382,197 @@ async def _execute_gates(
                 )
             break
     return tool_gate.evaluate_sequence(gate_results)
+
+
+def _is_pytest_exit_code_5(result: ToolResult) -> bool:
+    """Check if a pytest result means 'no tests collected' (exit code 5)."""
+    return result.returncode == 5 and result.tool == "pytest"
+
+
+def _affected_test_files(changed_files: list[str], workspace_path: str) -> list[str]:
+    """Map changed source files to corresponding test files.
+
+    For each changed .py file, search the workspace for test files
+    that follow common naming conventions (e.g., ``tests/test_{stem}.py``).
+
+    Returns a sorted, unique list of relative test file paths.
+    """
+    root = Path(workspace_path)
+    if not root.is_dir():
+        return []
+
+    affected: set[str] = set()
+
+    for cf in changed_files:
+        if not cf.endswith(".py"):
+            continue
+
+        stem = Path(cf).stem  # "executor" from "sdlc/runtime/executor.py"
+
+        # Match any tests dir containing a test_{stem}.py file
+        for test_file in root.glob(f"**/tests/test_{stem}.py"):
+            affected.add(str(test_file.relative_to(root)))
+
+        # Also match test_{stem}.py directly under the workspace root
+        direct = root / f"test_{stem}.py"
+        if direct.is_file():
+            affected.add(f"test_{stem}.py")
+
+        # If the changed file is itself a test file, include it
+        if (
+            "/test_" in cf
+            or "/tests/" in cf
+            or cf.startswith("test_")
+            or cf.endswith("_test.py")
+        ):
+            affected.add(cf)
+
+    return sorted(affected)
+
+
+async def _execute_gates_on_changed(
+    tool_executor: ToolExecutor,
+    tool_gate: ToolGate,
+    gates: list[tuple[str, str]],
+    task_id: str,
+    phase: str,
+    workspace_path: str,
+    changed_files: list[str],
+    base_payload: dict[str, object],
+) -> GateSequenceResult:
+    """Run gates per-file on changed files during Coding phase with fail-fast."""
+    gate_results: list[GateResult] = []
+    root = Path(workspace_path)
+    for gate_name, tool_name in gates:
+        # Coverage and secret scanner run on the full workspace (not per-file)
+        if tool_name == "secret_scanner":
+            gate_result = await _run_secret_scanner_gate(gate_name, base_payload, workspace_path)
+            gate_results.append(gate_result)
+            if not gate_result.passed and not gate_result.skipped:
+                remaining = gates[len(gate_results):]
+                for rem_gate_name, rem_tool_name in remaining:
+                    gate_results.append(
+                        GateResult(
+                            gate=rem_gate_name,
+                            tool=rem_tool_name,
+                            passed=False,
+                            skipped=True,
+                            skip_reason=f"Previous gate failed: {gate_name}",
+                        ),
+                    )
+                break
+            continue
+
+        if tool_name == "coverage":
+            gate_result = await _run_coverage_gate(gate_name, workspace_path)
+            gate_results.append(gate_result)
+            if not gate_result.passed and not gate_result.skipped:
+                remaining = gates[len(gate_results):]
+                for rem_gate_name, rem_tool_name in remaining:
+                    gate_results.append(
+                        GateResult(
+                            gate=rem_gate_name,
+                            tool=rem_tool_name,
+                            passed=False,
+                            skipped=True,
+                            skip_reason=f"Previous gate failed: {gate_name}",
+                        ),
+                    )
+                break
+            continue
+
+        if tool_name == "semgrep":
+            gate_result = await _run_security_gate(gate_name, workspace_path)
+            gate_results.append(gate_result)
+            if not gate_result.passed and not gate_result.skipped:
+                remaining = gates[len(gate_results):]
+                for rem_gate_name, rem_tool_name in remaining:
+                    gate_results.append(
+                        GateResult(
+                            gate=rem_gate_name,
+                            tool=rem_tool_name,
+                            passed=False,
+                            skipped=True,
+                            skip_reason=f"Previous gate failed: {gate_name}",
+                        ),
+                    )
+                break
+            continue
+
+        # Determine which changed files are relevant for this tool
+        targets = _gate_targets(tool_name, changed_files)
+        if not targets:
+            # No relevant files changed — gate passes trivially
+            gate_results.append(
+                GateResult(
+                    gate=gate_name,
+                    tool=tool_name,
+                    passed=True,
+                    output="No relevant changed files to check.",
+                ),
+            )
+            continue
+
+        failed = False
+        for cf in targets:
+            file_payload = dict(base_payload)
+            file_payload["path"] = str(root / cf)
+            tool_result = await tool_executor.execute(tool_name, file_payload)
+
+            # Skip "no tests collected" from pytest on non-test files
+            if not tool_result.passed and _is_pytest_exit_code_5(tool_result):
+                continue
+
+            if not tool_result.passed:
+                gate_result = _map_to_gate_result(gate_name, tool_name, tool_result)
+                gate_results.append(gate_result)
+                failed = True
+                break
+
+        if failed:
+            remaining = gates[len(gate_results):]
+            for rem_gate_name, rem_tool_name in remaining:
+                gate_results.append(
+                    GateResult(
+                        gate=rem_gate_name,
+                        tool=rem_tool_name,
+                        passed=False,
+                        skipped=True,
+                        skip_reason=f"Previous gate failed: {gate_name}",
+                    ),
+                )
+            break
+        else:
+            # All relevant files passed this gate
+            gate_results.append(
+                GateResult(
+                    gate=gate_name,
+                    tool=tool_name,
+                    passed=True,
+                    output=f"All {len(targets)} changed file(s) passed {tool_name}",
+                ),
+            )
+
+    return tool_gate.evaluate_sequence(gate_results)
+
+
+def _gate_targets(tool_name: str, changed_files: list[str]) -> list[str]:
+    """Filter changed files to those relevant for a given tool.
+
+    For pytest, only include files that look like test files.
+    For ruff and mypy, include all Python files.
+    For secret_scanner, include all files (secrets can be in any file).
+    """
+    if tool_name == "pytest":
+        return [
+            f for f in changed_files
+            if f.endswith(".py")
+            and ("/test_" in f or "/tests/" in f or f.startswith("test_") or f.endswith("_test.py"))
+        ]
+    if tool_name == "secret_scanner":
+        return list(changed_files)
+    # ruff, mypy, and other file-level tools — include all Python files
+    return [f for f in changed_files if f.endswith(".py")]
 
 
 def _is_iteration_limit_reached(
@@ -297,6 +634,7 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
     tool_executor: ToolExecutor | None = None,
     tool_gate: ToolGate | None = None,
     workspace_path: str = ".",
+    all_files: bool = False,
 ) -> dict[str, Any]:
     trace_id: str | None = None
     if tracer is not None:
@@ -337,7 +675,7 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
             "hint": "Call sdlc_get_next_action to resync",
         }
 
-    if phase == "Chatting" and next_phase == "Done":
+    if phase == "Chatting" and next_phase == "Done" and task.mode != "bugfix":
         return {
             "accepted": False,
             "error": "Chatting -> Done shortcut is disabled for normal feature tasks.",
@@ -520,6 +858,7 @@ async def submit_output(  # noqa: C901, PLR0912, PLR0913
 
                 gate_sequence_result = await _execute_gates(
                     tool_executor, tool_gate, gates, task_id, phase, workspace_path,
+                    all_files=all_files,
                 )
                 if gate_sequence_result.passed:
                     break

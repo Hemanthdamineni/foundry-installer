@@ -60,6 +60,7 @@ DEFAULT_GATE_ORDER = [
     ("coverage", "coverage"),
     ("security", "semgrep"),
     ("benchmarks", "benchmarks"),
+    ("secrets", "secret_scanner"),
 ]
 
 
